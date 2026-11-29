@@ -1,8 +1,10 @@
 """命令行计算器：支持 + - × ÷ * / ( ) 与小数，精确十进制运算，无浮点误差。
 
-一元正负号处理策略：在词法阶段把紧邻数字的一元 + / - 直接并入该数字
-（如 5×-1×-2 -> 5 × (-1) × (-2)），不再当作独立运算符参与优先级比较，
-从根本上避免一元号与乘除的优先级歧义。
+一元正负号用「插入 0」的方式处理：
+    开头/运算符后/左括号后的 '-' -> 插入 0，再把 '-' 当普通减法（如 5×-1 -> 0-1）
+    开头/运算符后/左括号后的 '+' -> 直接丢弃（如 5×+1 -> 5×1）
+这样所有 token 都是纯数字和普通二元运算符，不存在一元优先级问题，
+5×-1×-2 = 5×(-1)×(-2) = 10、5×-1000 = -5000 均正确。
 """
 
 import re
@@ -14,59 +16,63 @@ class MathError(Exception):
 
 
 VALID_CHARS_RE = re.compile(r"^[\d+\-×÷*/().\s]+$")
-TOKEN_RE = re.compile(r"\s*(\d+(?:\.\d+)?|[+\-×÷*/()])")
+NUM_RE = re.compile(r"(?:\d+\.\d+|\d+\.|\.\d+|\d+)")  # 支持 .5、5.、1.5
 
 
 def tokenize(s):
-    """切 token 并把一元 +/- 合并进随后的数字。"""
+    """切分为数字 / 运算符 / 括号 token，一元 +/- 归一化为 0- 或直接丢弃。"""
     if not VALID_CHARS_RE.match(s):
         raise MathError()
-    raw = []
+    tokens = []
     pos = 0
+    expect_operand = True  # 当前位置是否期待一个操作数（一元号只可能出现在此时）
     while pos < len(s):
-        if s[pos].isspace():
+        ch = s[pos]
+        if ch.isspace():
             pos += 1
             continue
-        m = TOKEN_RE.match(s, pos)
-        if not m:
-            raise MathError()
-        raw.append(m.group(1))
-        pos = m.end()
-    if not raw:
-        raise MathError()
-
-    tokens = []
-    skip = False
-    for i, t in enumerate(raw):
-        if skip:
-            skip = False
+        m = NUM_RE.match(s, pos)
+        if m:
+            tokens.append(m.group(0))
+            pos = m.end()
+            expect_operand = False
             continue
-        if t in "+-":
-            prev = tokens[-1] if tokens else None
-            # 一元号：位于开头，或前面是运算符 / 左括号
-            if prev is None or prev in ("+", "-", "×", "÷", "*", "/", "("):
-                nxt = raw[i + 1] if i + 1 < len(raw) else None
-                if nxt is None or not nxt[0].isdigit():
-                    raise MathError()  # +- 后面必须跟数字，如 3+×
-                tokens.append(t + nxt)
-                skip = True  # 消费掉后面的数字
-                continue
-        tokens.append(t)
+        if ch in "+-" and expect_operand:
+            # 一元号：后面可以是数字、小数点或左括号，如 5×-1、-(2+3)
+            nxt = None
+            for j in range(pos + 1, len(s)):
+                if not s[j].isspace():
+                    nxt = s[j]
+                    break
+            if nxt is None or (not nxt.isdigit() and nxt != "(" and nxt != "."):
+                raise MathError()  # 如 3+×
+            if ch == "-":
+                tokens.append("0")
+                tokens.append("-")
+            pos += 1
+            continue  # 仍期待操作数，如 3+-2 中的 +
+        if ch in "+-×÷*/()":
+            tokens.append(ch)
+            pos += 1
+            expect_operand = ch == "("
+            continue
+        if ch == ".":
+            raise MathError()  # 裸小数点（前面没有数字）不合法
+        raise MathError()
     if not tokens:
         raise MathError()
     return tokens
 
 
 def insert_implicit_mul(tokens):
-    """插入省略的乘号：2(3+4) -> 2*(3+4)、(1)(2) -> (1)*(2)、2 3 视为非法由后续检测。"""
+    """插入省略的乘号：2(3+4) -> 2*(3+4)、(1)(2) -> (1)*(2)。"""
     out = []
-    value_end = {"num", ")"}
     for t in tokens:
         prev = out[-1] if out else None
-        prev_kind = "num" if prev is not None and is_num(prev) else prev
-        if t == "(" and prev_kind in value_end:
+        prev_closes = prev == ")" or (prev is not None and prev[0].isdigit())
+        if t == "(" and prev_closes:
             out.append("*")
-        elif is_num(t) and prev == ")":
+        elif t[0].isdigit() and prev == ")":
             out.append("*")
         out.append(t)
     return out
@@ -76,8 +82,7 @@ PREC = {"+": 1, "-": 1, "×": 2, "÷": 2, "*": 2, "/": 2}
 
 
 def is_num(t):
-    """数字 token 可能带一元正负号前缀，如 -1、+3.5。"""
-    return t[0].isdigit() or (t[0] in "+-" and len(t) > 1 and t[1].isdigit())
+    return t[0].isdigit()
 
 
 def to_rpn(tokens):
@@ -87,7 +92,7 @@ def to_rpn(tokens):
     prev = None
     for t in tokens:
         if is_num(t):
-            if prev is not None and is_num(prev):
+            if prev is not None and (is_num(prev) or prev == ")"):
                 raise MathError()  # 数字紧贴数字，如 2 3
             out.append(t)
         elif t in PREC:
@@ -97,11 +102,11 @@ def to_rpn(tokens):
                 out.append(ops.pop())
             ops.append(t)
         elif t == "(":
-            if prev is not None and (prev[0].isdigit() or prev == ")"):
+            if prev is not None and (is_num(prev) or prev == ")"):
                 raise MathError()
             ops.append(t)
         elif t == ")":
-            if prev is None or prev in ("(",) + tuple(PREC):
+            if prev is None or prev == "(" or prev in PREC:
                 raise MathError()
             while ops and ops[-1] != "(":
                 out.append(ops.pop())
